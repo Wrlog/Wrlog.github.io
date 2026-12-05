@@ -1,334 +1,384 @@
 ---
 layout: post
-title: "Variational Autoencoder (VAE) for Model-Informed Precision Dosing and Complex Pharmacokinetic Profiles"
+title: "Variational Autoencoders for Missing-Value Imputation in Clinical Pharmacology Data"
 categories: [Machine Learning, Pharmacometrics]
-description: "Application of Variational Autoencoders for precision dosing and modeling pharmacokinetic profiles that cannot be adequately described by traditional ODE-based models"
-keywords: "Variational Autoencoder, VAE, Model-Informed Precision Dosing, MIPD, Deep Learning, Pharmacokinetics, Neural Networks, ODE Alternatives"
+description: "Using variational autoencoders to impute missing covariates and lab values in clinical pharmacology datasets, and why the dosing forecast itself is a job for neural ODEs instead"
+keywords: "Variational Autoencoder, VAE, Missing Data, Imputation, Multiple Imputation, MIWAE, MICE, Clinical Data, Neural ODE, Model-Informed Precision Dosing, MIPD"
 date: 2025-08-08
 ---
 
 ## Introduction
 
-These are notes on using variational autoencoders (VAEs) for two things in
-pharmacometrics: model-informed precision dosing (MIPD) based on
-patient-specific profiles, and describing PK profiles that conventional
-ODE-based compartmental models struggle with.
+These are notes on using variational autoencoders (VAEs) to fill in missing
+values in clinical pharmacology datasets: baseline covariates, routine labs,
+and the feature matrices that machine learning models are trained on.
 
-A conventional PK model makes you pick a structure up front. That structure is
-what gives the parameters physiological meaning and what lets the model
-extrapolate. A VAE relaxes it and gives up interpretability and extrapolation
-in exchange for flexibility. Whether that's worth it depends on the problem,
-and I've tried to say below where I think it isn't.
+An earlier version of this post pitched VAEs as a precision dosing tool. That
+was the wrong job for them. Forecasting a patient's concentration or biomarker
+trajectory under a candidate dose needs a model that knows about time and
+dosing events, and that is what neural ODEs are for (there's a section on this
+near the end). What a VAE does well is learn the joint structure of many
+correlated variables, which is exactly what you need when some of those
+variables are missing.
 
-## What ODE models do and do not constrain
+So the split in this post is:
 
-Compartmental models assume specific functional relationships:
+- **VAE**: impute missing covariates and labs, with multiple draws so the
+  uncertainty from imputation is carried forward.
+- **Neural ODE**: forecast the individual trajectory and pick the dose.
 
-$$
-\frac{dC}{dt} = -k \cdot C
-$$
+## Why missing data matters here
 
-or more complex structures:
+Data from routine care is full of holes. In a pediatric inflammatory bowel
+disease cohort, for example, albumin, CRP, ESR and fecal calprotectin are
+measured when the clinician orders them, not on a schedule. Weight is missing
+at some visits, and some baseline labs were never drawn.
 
-$$
-\frac{dC}{dt} = \frac{Dose \cdot k_a}{V} \cdot e^{-k_a \cdot t} - k_{el} \cdot C
-$$
+The common quick fixes all have costs:
 
-The case for flexible models often gets overstated, so a few things this does
-not imply:
+- **Complete-case analysis** drops every patient with any missing value. With
+  20 variables that are each 5% missing, you lose around 64% of patients if
+  the gaps are independent ($1 - 0.95^{20}$), and what remains is usually not a random subset.
+- **Mean or median imputation** keeps everyone but shrinks variance and
+  weakens correlations, so covariate effects are biased toward zero.
+- **Last observation carried forward** assumes nothing changed between visits,
+  which fails for exactly the labs that move with disease activity.
 
-- Multi-exponential decay isn't a limitation. A linear compartmental system
-  produces sums of exponentials by construction; that's what the compartments
-  are.
-- Enterohepatic recirculation and target-mediated disposition aren't
-  "non-compartmental". Both have well-established ODE formulations, and the
-  TMDD system is written out in an earlier post on this site.
-- Irregular sampling isn't a problem for ODE models. Nonlinear mixed-effects
-  estimation was built for sparse, unbalanced clinical data. If anything it's
-  the other way round: a network that outputs a fixed grid of time points is
-  what has trouble with irregular sampling.
+The standard baseline is multiple imputation by chained equations (MICE). A
+VAE is an alternative that models all the variables jointly, through a shared
+latent space, instead of one at a time.
 
-The actual motivation is narrower. ODE models make you commit to a structure
-before fitting, and that commitment is what lets the model extrapolate to
-doses and populations it hasn't seen. A flexible model is worth considering
-when the structure really is unknown, when the profile shape itself carries
-useful information (clustering patients by profile shape, say), or when
-there's enough data to learn the structure instead of assuming it. Those
-situations exist but they're the exception, and the baseline to beat is a
-properly specified population PK model.
+### The missingness mechanism comes first
 
-## VAE architecture for PK
+Before choosing any method, ask why the value is missing:
+
+- **MCAR** (missing completely at random): a sample was lost or haemolysed.
+  Nothing about the patient explains the gap.
+- **MAR** (missing at random): missingness depends only on things you
+  observed. Calprotectin is checked less often in patients whose clinical
+  score is already in remission, for example.
+- **MNAR** (missing not at random): missingness depends on the missing value
+  itself. A lab isn't drawn because the clinician expects it to be normal.
+
+A standard VAE imputer, like MICE, assumes MAR. Under MNAR every
+imputation-based method is biased unless the missingness mechanism is
+modelled explicitly (not-MIWAE, listed in the references, is one way to do
+that with a VAE).
+
+One case that looks like missing data but isn't: **drug concentrations below
+the limit of quantification are censored, not missing**. You know the value is
+below the LLOQ. Handle them in the likelihood (Beal's M3 method in NONMEM)
+instead of imputing them.
+
+## How a VAE imputes
+
+### Setup
+
+Let $x \in \mathbb{R}^p$ be one patient's vector of (standardized) variables,
+and $m \in \{0,1\}^p$ the mask, where $m_j = 1$ if $x_j$ was observed. Split
+$x$ into observed and missing parts, $x_{obs}$ and $x_{mis}$.
 
 ### Encoder
 
-The encoder maps observed concentration-time data to a latent representation
-of patient physiology:
+The encoder sees only the observed values, plus the mask so that it can tell
+"missing" from "zero":
 
 $$
-q_\phi(z \mid x) = \mathcal{N}(\mu_\phi(x), \sigma_\phi^2(x))
+q_\phi(z \mid x_{obs}) = \mathcal{N}\big(\mu_\phi(x \odot m,\ m),\ \sigma_\phi^2(x \odot m,\ m)\big)
 $$
 
-where:
-- $x = \{C_{obs}(t_1), C_{obs}(t_2), ..., C_{obs}(t_n), \text{covariates}\}$ represents observed data
-- $z$ is the latent vector encoding patient-specific PK characteristics
-- $\mu_\phi(x)$ and $\sigma_\phi(x)$ are neural network outputs parameterizing the latent distribution
-
-The idea is that the latent vector picks up patient-specific clearance,
-volume of distribution and absorption characteristics, and inter-individual
-variability in PK behavior generally.
+The latent vector $z$ summarizes the patient: whatever shared structure links
+their albumin, CRP, weight, disease activity and so on.
 
 ### Decoder
 
-The decoder reconstructs concentration-time profiles from the latent
-representation:
+The decoder maps $z$ back to a distribution over all $p$ variables, missing
+ones included:
 
 $$
-p_\theta(C(t) \mid z, \text{Dose}) = \mathcal{N}(\mu_\theta(z, \text{Dose}), \sigma_\theta^2)
+p_\theta(x \mid z) = \prod_{j=1}^{p} \mathcal{N}\big(x_j \mid \mu_{\theta,j}(z),\ \sigma_{\theta,j}^2(z)\big)
 $$
 
-and $\mu_\theta(z, \text{Dose})$ can represent profiles that don't come from
-an ODE:
+Continuous variables get a Gaussian here, after a log transform for skewed
+labs like CRP and calprotectin. Binary and categorical variables need
+Bernoulli or categorical outputs instead; HI-VAE is built for mixed types.
+
+### Training only on what was observed
+
+The trick is that the reconstruction term only counts entries that were
+actually observed:
 
 $$
-C_{pred}(t) = \text{Decoder}(z, \text{Dose}, t)
+\mathcal{L} = \mathbb{E}_{q_\phi(z \mid x_{obs})}\Big[\sum_{j:\,m_j = 1} \log p_\theta(x_j \mid z)\Big] - \beta \cdot D_{KL}\big(q_\phi(z \mid x_{obs}) \parallel p(z)\big)
 $$
 
-There's a gap between this expression and the code below, though. Writing
-$\text{Decoder}(z, \text{Dose}, t)$ suggests a function of continuous time,
-but the network in the code outputs a fixed vector of `time_points` values. It
-only knows about the grid it was trained on, and it has no idea that
-concentration at $t + \Delta t$ is related to concentration at $t$. Neural
-ODEs are meant to close that gap (see below).
+with prior $p(z) = \mathcal{N}(0, I)$. The model never gets a target for a
+value nobody measured.
 
-Within that grid, the decoder isn't limited to exponential or polynomial
-forms. It can learn arbitrary concentration-time curves, multi-modal shapes,
-non-standard absorption and complicated elimination phases.
+On its own, that objective doesn't force the encoder to cope with gaps,
+because it always sees every observed value. So during training I also hide a
+random share of the *observed* entries from the encoder, while still scoring
+them in the loss. The model then learns to predict values it can't see, which
+is exactly what it has to do at imputation time.
 
-### Variational inference
+### Multiple imputation
 
-The latent vector is sampled with the reparameterization trick:
+To impute, encode the observed part, then sample:
 
 $$
-z = \mu_\phi(x) + \sigma_\phi(x) \odot \epsilon, \quad \epsilon \sim \mathcal{N}(0, I)
+z^{(k)} \sim q_\phi(z \mid x_{obs}), \qquad x_{mis}^{(k)} \sim p_\theta(x_{mis} \mid z^{(k)}), \qquad k = 1, \dots, K
 $$
 
-which allows gradient-based optimization while keeping the probabilistic
-interpretation.
+Each draw gives a completed dataset, and observed values are never changed.
+Fit the downstream model on each of the $K$ datasets and pool the results
+with Rubin's rules. The spread across draws is the uncertainty that
+single imputation hides.
 
-## Application 1: precision dosing
+These draws are approximate: they come from the encoder's posterior, not the
+true conditional $p(x_{mis} \mid x_{obs})$. MIWAE improves on them with
+importance weighting, and is worth using if calibration of the imputations
+matters.
 
-For MIPD the VAE learns individual PK characteristics from sparse
-observational data.
+## Implementation
 
-Training:
-1. Encoder processes observed concentrations: $z_i = \text{Encoder}(C_{obs,i}, \text{covariates}_i)$
-2. Each patient's latent vector $z_i$ captures the shape of their PK profile
-3. Decoder learns to predict full profiles: $C_{pred,i} = \text{Decoder}(z_i, \text{Dose}_i)$
-
-Dose optimization: given a target exposure (e.g. an AUC target or trough
-concentration), the dose for patient $i$ is
-
-$$
-\text{Dose}_{optimal,i} = \arg\min_{\text{Dose}} |\text{Target} - \text{Decoder}(z_i, \text{Dose})|
-$$
-
-What this offers for MIPD: full profiles inferred from a few observations,
-individual variability held in the latent space, dose individualization done
-directly in that patient-specific space, and prediction intervals from the
-probabilistic framework.
-
-### Implementation example
+A minimal PyTorch version for continuous variables:
 
 ```python
 import torch
 import torch.nn as nn
 
-class PKVAE(nn.Module):
-    def __init__(self, latent_dim=8, time_points=24):
-        super().__init__()
-        self.latent_dim = latent_dim      # encode() needs this at call time
-        self.time_points = time_points
-        # Encoder: concentration-time data -> latent distribution
-        self.encoder = nn.Sequential(
-            nn.Linear(time_points + 3, 64),  # +3 for covariates
-            nn.ReLU(),
-            nn.Linear(64, 32),
-            nn.ReLU(),
-            nn.Linear(32, latent_dim * 2)  # mean and log-variance
-        )
-        
-        # Decoder: latent + dose -> concentration profile
-        self.decoder = nn.Sequential(
-            nn.Linear(latent_dim + 1, 32),  # +1 for dose
-            nn.ReLU(),
-            nn.Linear(32, 64),
-            nn.ReLU(),
-            nn.Linear(64, time_points)
-        )
-    
-    def encode(self, x):
-        h = self.encoder(x)
-        mu, logvar = h[:, :self.latent_dim], h[:, self.latent_dim:]
-        return mu, logvar
-    
-    def reparameterize(self, mu, logvar):
-        std = torch.exp(0.5 * logvar)
-        eps = torch.randn_like(std)
-        return mu + eps * std
-    
-    def decode(self, z, dose):
-        return self.decoder(torch.cat([z, dose.unsqueeze(1)], dim=1))
-    
-    def forward(self, x, dose):
-        mu, logvar = self.encode(x)
-        z = self.reparameterize(mu, logvar)
-        recon = self.decode(z, dose)
-        return recon, mu, logvar
 
-def precision_dosing_loss(recon, target, mu, logvar, beta=0.1):
-    # Both terms sum over the feature axis and average over the batch. Mixing a
-    # mean reconstruction with a summed KL, as is often written, makes beta
-    # depend on batch size and on how many time points you happen to have.
-    recon_loss = nn.functional.mse_loss(
-        recon, target, reduction="none").sum(dim=1).mean()
-    kl_loss = (-0.5 * (1 + logvar - mu.pow(2) - logvar.exp()).sum(dim=1)).mean()
-    return recon_loss + beta * kl_loss
+class MaskedVAE(nn.Module):
+    """VAE imputer for a standardized feature matrix with missing entries.
+
+    x:    (n, p) features, standardized; missing entries can hold any value
+    mask: (n, p) 1.0 where observed, 0.0 where missing
+    """
+
+    def __init__(self, p, latent_dim=4, hidden=64):
+        super().__init__()
+        self.latent_dim = latent_dim
+        # Encoder sees the zeroed-out features and the mask
+        self.encoder = nn.Sequential(
+            nn.Linear(2 * p, hidden), nn.ReLU(),
+            nn.Linear(hidden, hidden), nn.ReLU(),
+            nn.Linear(hidden, 2 * latent_dim),  # mean and log-variance of z
+        )
+        # Decoder gives a mean and log-variance for every feature
+        self.decoder = nn.Sequential(
+            nn.Linear(latent_dim, hidden), nn.ReLU(),
+            nn.Linear(hidden, hidden), nn.ReLU(),
+            nn.Linear(hidden, 2 * p),
+        )
+
+    def encode(self, x, mask):
+        h = self.encoder(torch.cat([x * mask, mask], dim=1))
+        return h[:, :self.latent_dim], h[:, self.latent_dim:]
+
+    def decode(self, z):
+        h = self.decoder(z)
+        p = h.shape[1] // 2
+        return h[:, :p], h[:, p:]
+
+    def forward(self, x, mask):
+        mu, logvar = self.encode(x, mask)
+        z = mu + torch.randn_like(mu) * torch.exp(0.5 * logvar)
+        x_mu, x_logvar = self.decode(z)
+        return x_mu, x_logvar, mu, logvar
+
+
+def masked_loss(x, mask, x_mu, x_logvar, mu, logvar, beta=1.0):
+    # Gaussian negative log-likelihood, counted only where x was observed.
+    # Both terms sum over features and average over patients, so beta means
+    # the same thing whatever the batch size or number of variables.
+    nll = 0.5 * (x_logvar + (x - x_mu) ** 2 / x_logvar.exp())
+    recon = (nll * mask).sum(dim=1).mean()
+    kl = (-0.5 * (1 + logvar - mu.pow(2) - logvar.exp()).sum(dim=1)).mean()
+    return recon + beta * kl
+
+
+def train(model, x, mask, epochs=2000, hide_rate=0.2, lr=1e-3):
+    x = torch.nan_to_num(x)  # NaNs would poison the loss even when masked
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    model.train()
+    for _ in range(epochs):
+        # Hide a random share of the observed entries from the encoder but
+        # still score them: this is what teaches the model to fill gaps.
+        seen = mask * (torch.rand_like(mask) > hide_rate).float()
+        x_mu, x_logvar, mu, logvar = model(x, seen)
+        loss = masked_loss(x, mask, x_mu, x_logvar, mu, logvar)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    return model
+
+
+@torch.no_grad()
+def impute(model, x, mask, n_imputations=20):
+    """Return n_imputations completed copies of x. Observed values are kept."""
+    x = torch.nan_to_num(x)
+    model.eval()
+    mu, logvar = model.encode(x, mask)
+    completed = []
+    for _ in range(n_imputations):
+        z = mu + torch.randn_like(mu) * torch.exp(0.5 * logvar)
+        x_mu, x_logvar = model.decode(z)
+        x_draw = x_mu + torch.randn_like(x_mu) * torch.exp(0.5 * x_logvar)
+        completed.append(torch.where(mask.bool(), x, x_draw))
+    return completed
 ```
 
-## Application 2: profiles that are hard to write as ODEs
+Some practical notes:
 
-Some PK profiles are awkward for standard ODE models.
+- Standardize with the mean and SD of the observed values *in the training
+  fold*, and back-transform the imputations afterwards (including undoing any
+  log transform).
+- Full-batch training as above is fine for a few hundred patients. Use
+  mini-batches for anything larger.
+- Keep the latent dimension small. With 10 to 30 clinical variables, 2 to 8
+  is plenty, and a large latent space with little data just memorizes.
 
-Multi-phase elimination with non-standard exponents. The traditional form is
-$C(t) = A_1 e^{-\lambda_1 t} + A_2 e^{-\lambda_2 t}$; the VAE version is
-$C(t) = \text{Decoder}(z, \text{Dose}, t)$, where the decoder learns the
-functional form.
+## Where imputation fits in PK work
 
-Irregular absorption. Complicated lag times, multiple absorption sites or food
-effects give profiles that don't follow a standard $k_a$ model. A decoder can
-learn these directly:
+**Don't impute the dependent variable in a population PK model.** Nonlinear
+mixed-effects estimation was built for sparse, unbalanced data: a
+concentration that wasn't sampled just isn't a row in the dataset. Imputing
+it adds fake information.
+
+**Covariates for population PK.** A missing baseline albumin or weight is a
+real problem, because NONMEM needs a value on every record. Multiple
+imputation and refitting the model on each completed dataset is the
+principled route. At minimum, compare the covariate estimates with and
+without imputation as a sensitivity analysis.
+
+**Feature matrices for machine learning.** Most models need a complete matrix
+(gradient boosting libraries such as XGBoost are an exception and handle
+missing values natively). Here the main pitfall is leakage: fit the imputer
+inside each cross-validation fold, on training patients only, and apply it to
+the held-out fold.
+
+**Labs repeated over time.** A plain VAE treats each row independently. For
+longitudinal labs, either add time and visit features to each row, or use a
+model built for sequences, such as GP-VAE or the neural ODE below.
+
+## Checking the imputations
+
+1. **Mask and recover.** In a held-out fold, hide 10 to 20% of the observed
+   entries, impute them, and compare against the truth (RMSE on the
+   standardized scale). Compare with mean imputation, MICE and missForest.
+   Remember that this hides values completely at random, which is kinder than
+   the real missingness mechanism.
+2. **Distributions.** Imputed values should look like plausible observed
+   values, conditional on the other variables. If every draw collapses onto
+   the mean, the decoder variance has shrunk and the multiple imputations are
+   no better than one.
+3. **Downstream effect.** This is the check that matters. Does the covariate
+   estimate, the remission prediction or the dose recommendation change
+   between imputation methods? If it doesn't, use the simplest method.
+
+To be honest about where VAEs win: on a small tabular clinical dataset (a few
+hundred patients, a dozen or two variables), MICE and missForest are often
+just as accurate, and much easier to explain. A VAE pays off when there are
+many correlated variables and enough patients to learn their structure:
+large lab panels, omics, or several cohorts pooled together.
+
+| Method | Uncertainty | Nonlinear relations | Small data | Notes |
+|--------|-------------|---------------------|------------|-------|
+| Mean / median | None | No | Fine | Shrinks variance and correlations |
+| LOCF | None | No | Fine | Assumes nothing changed between visits |
+| MICE | Yes (multiple draws) | Only if specified | Good | The standard baseline |
+| missForest | No (single fill) | Yes | Good | Strong accuracy on tabular data |
+| VAE / MIWAE | Yes (multiple draws) | Yes | Weak | Best with many variables and many patients |
+
+## The dosing forecast is a job for neural ODEs
+
+Precision dosing asks a different question: given this patient's sparse
+levels so far, what will their concentration or biomarker do under each
+candidate dose, and which dose hits the target? Answering it needs a model
+that:
+
+- predicts at any time point, not just a fixed grid,
+- handles doses as events that happen at specific times,
+- and extrapolates sensibly to a dose the patient hasn't had.
+
+A VAE with a fixed-grid decoder can't do any of these. It outputs a vector of
+values at training time points, and it doesn't know that the concentration at
+$t + \Delta t$ follows from the concentration at $t$. A neural ODE keeps that
+time structure and only learns the dynamics:
 
 $$
-C_{abs}(t) = \text{Decoder}_{abs}(z_{abs}, t)
+\frac{d\mathbf{h}}{dt} = f_\theta(\mathbf{h}, t, \text{covariates}), \qquad C(t) = g(\mathbf{h}(t))
 $$
 
-where $z_{abs}$ encodes patient-specific absorption characteristics.
-
-Target-mediated or saturable processes. When TMDD or another saturable process
-causes non-exponential decay, the VAE can capture the profile shape without
-explicit Michaelis-Menten equations:
-
-$$
-C(t) = \text{Decoder}(z, \text{Dose}, t, \text{Target}_{level})
-$$
-
-### Objective
-
-The VAE objective trades off reconstruction accuracy against regularization
-of the latent space:
+In a latent neural ODE, an encoder runs over the patient's observed levels
+(at whatever times they were taken) and produces the initial latent state.
+The ODE is integrated forward with an ordinary solver, and doses enter as
+jumps in the latent state at the times they were given. To choose a dose,
+integrate forward under each candidate regimen and pick the one closest to the
+target:
 
 $$
-\mathcal{L}_{VAE} = \mathbb{E}_{q_\phi(z|x)}[\log p_\theta(C \mid z, \text{Dose})] - \beta \cdot D_{KL}(q_\phi(z \mid x) \parallel p(z))
+\text{Dose}_{i}^{*} = \arg\min_{\text{Dose}} \big|\,\text{Target} - C_i(t;\ \text{Dose})\,\big|
 $$
 
-The first term is the reconstruction term (fit to the observed data), the
-second is the KL divergence pulling toward the prior $p(z) = \mathcal{N}(0, I)$,
-and $\beta$ weights the two.
+My [latent-ode](https://github.com/Wrlog/latent-ode) project tries this on
+simulated data where the true model is known ([results
+dashboard](https://wrlog.github.io/latent-ode/)). It matches population PK with
+no levels, falls behind a MAP Bayesian popPK comparator once levels are
+available, and does better when clearance changes partway through treatment,
+which a constant-clearance popPK model can't follow. That's roughly what to
+expect: a properly specified population PK model is still the baseline to
+beat, and a neural ODE earns its place where the mechanism is partly unknown
+or changes over time. A hybrid, with the known compartments written down and
+only the uncertain term (say, a time-varying clearance) learned, is where I'd
+start.
 
-### Comparing fits
+## Putting the two together
 
-$$
-\text{Reconstruction error} = \frac{1}{N} \sum_{i=1}^{N} ||C_{obs,i} - C_{pred,i}||^2
-$$
+The pieces fit into one pipeline:
 
-This says nothing about how complex a profile is. A model with enough capacity
-pushes it toward zero on the training set however simple the underlying
-profile. It's only informative on held-out patients, and even then a lower
-value has to be weighed against how many parameters it took to get there.
+1. The VAE imputes missing covariates and labs, producing $K$ completed
+   datasets.
+2. The neural ODE (or population PK model) is fitted or run on each one and
+   forecasts the patient's trajectory under each candidate dose.
+3. The $K$ dose recommendations are pooled. If they disagree a lot, the
+   missing data matters for this patient, and drawing the missing lab is
+   worth more than any model.
 
-## Neural ODEs
-
-A decoder that outputs a fixed grid throws away the one thing we know for sure
-about a concentration-time profile: it's the solution of a differential
-equation in time. A neural ODE keeps that structure and only learns the
-right-hand side,
-
-$$
-\frac{d\mathbf{h}}{dt} = f_\theta(\mathbf{h}, t, z), \qquad C(t) = g(\mathbf{h}(t))
-$$
-
-where $f_\theta$ is a neural network and the profile comes from integrating it
-with an ordinary solver. That gets back what the plain decoder loses:
-
-- Continuous time. The profile can be evaluated at any $t$, so irregular and
-  patient-specific sampling works the same way as in a conventional PK model.
-- Dosing events. Integration restarts at each dose, so multiple doses and
-  infusions are handled the way they actually happen instead of being baked
-  into a fixed output grid.
-- Partial mechanism. You can write down the known part of the system and learn
-  only the unknown part. This hybrid is where I'd start: a one-compartment
-  model with a learned clearance term is much easier to justify, and much more
-  identifiable, than a black box over the whole profile.
-
-The downsides: neural ODEs train slowly, suffer from whatever stiffness the
-solver has trouble with, and overfit easily on sparse clinical data, so they
-shouldn't be the default. But if the reason for dropping ODEs is that the
-profile shape is unusual, a neural ODE makes more sense than throwing away the
-time structure entirely.
-
-## Combining with conventional pharmacometrics
-
-VAEs can also sit alongside ODE models: to classify which patients need a
-complex model and which a simple one, to model the residual deviations from
-ODE predictions, or to look for nonlinear covariate relationships in the
-latent space.
-
-| Aspect | ODE Models | VAE Models |
-|--------|-----------|-----------|
-| **Mathematical Form** | Fixed (exponential, polynomial) | Learned (arbitrary) |
-| **Profile Flexibility** | Limited to assumed structure | High flexibility |
-| **Interpretability** | High (clear parameters) | Moderate (latent space) |
-| **Data Requirements** | Moderate | Higher (for training) |
-| **Extrapolation** | Good (mechanistic) | Poor outside the training distribution |
-| **Unusual profile shapes** | Needs the right structure chosen | Learned from data, given enough of it |
-
-## Possible uses
-
-On the precision dosing side: inferring full profiles from sparse therapeutic
-drug monitoring samples, pediatric dosing with complicated age-dependent PK
-changes, and organ impairment without assuming the standard clearance
-relationships.
-
-On the profile side: biologics with TMDD (saturable elimination without
-explicit Michaelis-Menten terms), enterohepatic recirculation (secondary peaks
-without adding compartments), and patient-specific absorption patterns learned
-from data.
-
-## Validation
-
-For dosing: cross-validate dose prediction accuracy on held-out patients,
-compare VAE-predicted doses with clinical outcomes prospectively, and check
-that the prediction intervals are calibrated against observed variability.
-
-For profile modeling: visual predictive checks of observed vs VAE-generated
-profiles, reconstruction error on independent datasets, and a check that the
-learned profiles are consistent with known PK principles.
-
-## Pros and cons
-
-In favor: it can fit profiles that are hard to describe with ODEs, it holds
-individual variability in the latent space, it handles limited observations
-through the learned population structure, and it can pick up nonlinear
-covariate relationships.
-
-Against: it needs a lot of training data, the latent space is harder to
-interpret than PK parameters, it extrapolates poorly beyond the training
-distribution, and it costs more compute than an ODE model.
+| Job | Tool | Why |
+|-----|------|-----|
+| Fill missing covariates and labs | VAE (or MICE) | Learns the joint structure of many variables, with multiple draws |
+| Forecast concentration or biomarker over time | Neural ODE or population PK | Continuous time, dosing events, extrapolation |
+| Choose the dose | Forecast model plus a target | Integrate forward under each candidate regimen |
 
 ## Summary
 
-VAEs give a flexible, patient-specific latent representation that can be used
-for dose individualization and for profile shapes that standard compartmental
-models handle badly. For most problems a well-specified population PK model is
-still the thing to beat, and when the time structure matters a neural ODE or a
-hybrid model is usually a better fit than a grid-output decoder.
+VAEs are a good tool for imputing missing covariates and lab values,
+especially with many correlated variables, and their multiple draws carry
+imputation uncertainty into whatever comes next. They aren't a precision
+dosing model. For forecasting the individual trajectory and choosing a dose,
+a neural ODE, ideally a hybrid with known mechanism, or a well-specified
+population PK model is the right tool.
+
+## References
+
+- Kingma DP, Welling M. Auto-encoding variational Bayes. ICLR 2014.
+- Rubin DB. *Multiple Imputation for Nonresponse in Surveys*. Wiley, 1987.
+- van Buuren S, Groothuis-Oudshoorn K. mice: Multivariate imputation by
+  chained equations in R. *J Stat Softw* 2011;45(3).
+- Stekhoven DJ, Bühlmann P. MissForest: non-parametric missing value
+  imputation for mixed-type data. *Bioinformatics* 2012;28(1):112–118.
+- Mattei PA, Frellsen J. MIWAE: Deep generative modelling and imputation of
+  incomplete data sets. ICML 2019.
+- Nazábal A, Olmos PM, Ghahramani Z, Valera I. Handling incomplete
+  heterogeneous data using VAEs. *Pattern Recognition* 2020;107:107501.
+- Ipsen NB, Mattei PA, Frellsen J. not-MIWAE: Deep generative modelling with
+  missing not at random data. ICLR 2021.
+- Fortuin V, Baranchuk D, Rätsch G, Mandt S. GP-VAE: Deep probabilistic time
+  series imputation. AISTATS 2020.
+- Beal SL. Ways to fit a PK model with some data below the quantification
+  limit. *J Pharmacokinet Pharmacodyn* 2001;28(5):481–504.
+- Chen RTQ, Rubanova Y, Bettencourt J, Duvenaud D. Neural ordinary
+  differential equations. NeurIPS 2018.
+- Rubanova Y, Chen RTQ, Duvenaud D. Latent ODEs for irregularly-sampled time
+  series. NeurIPS 2019.
