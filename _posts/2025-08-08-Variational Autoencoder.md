@@ -75,7 +75,7 @@ instead of imputing them.
 ### Setup
 
 Let $x \in \mathbb{R}^p$ be one patient's vector of (standardized) variables,
-and $m \in \{0,1\}^p$ the mask, where $m_j = 1$ if $x_j$ was observed. Split
+and $m \in \lbrace 0,1 \rbrace^p$ the mask, where $m_j = 1$ if $x_j$ was observed. Split
 $x$ into observed and missing parts, $x_{obs}$ and $x_{mis}$.
 
 ### Encoder
