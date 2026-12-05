@@ -150,7 +150,6 @@ permalink: /about/
       <li class="chip chip-orange">CatBoost</li>
       <li class="chip chip-orange">SHAP</li>
       <li class="chip chip-orange">Neural ODEs</li>
-      <li class="chip chip-orange">Variational autoencoders</li>
       <li class="chip chip-orange">Deep Q-networks</li>
     </ul>
     <p class="sg-note">Used in my dissertation for remission prediction and
